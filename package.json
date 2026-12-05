@@ -1,0 +1,21 @@
+{
+  "name": "build-cache",
+  "version": "0.1.0",
+  "description": "Multi-process local build artifact cache with group quotas, borrowing, atomic publish and crash recovery",
+  "type": "module",
+  "main": "build/src/index.js",
+  "types": "build/src/index.d.ts",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test build/test/*.test.js",
+    "demo": "npm run build && node build/demo/orchestrator.js",
+    "fixtures": "node scripts/generate-fixtures.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

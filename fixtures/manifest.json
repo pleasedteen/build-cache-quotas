@@ -1,0 +1,34 @@
+{
+  "alpha-64k.bin": {
+    "size": 65536,
+    "sha256": "b7c22ce07db645872a4ca4aa8b03d17b897d598a3103b35711065f2f46f63a7e"
+  },
+  "beta-96k.bin": {
+    "size": 98304,
+    "sha256": "bdc3f308c29ce97ab419de297c8561465bc2627115bd8e175219df48f43fa772"
+  },
+  "gamma-128k.bin": {
+    "size": 131072,
+    "sha256": "dd80b5d7897cd8af380341345bf94b79820faec6f14130f617ef058ef69c3b29"
+  },
+  "delta-160k.bin": {
+    "size": 163840,
+    "sha256": "22cf165665f4800ce6e2bc90d4fa15921a6b8ecf86077ebb4923c5751d44e0b0"
+  },
+  "epsilon-192k.bin": {
+    "size": 196608,
+    "sha256": "7b4acf3c09bcb7e3b4d6491098bec6525ffdf03379eaba6c885b1a557cff85b2"
+  },
+  "zeta-256k.bin": {
+    "size": 262144,
+    "sha256": "f8424617db3a6f2b88020e061b51f4e39a8c7cb9fed80b4798eaea4bd92e4f3c"
+  },
+  "eta-320k.bin": {
+    "size": 327680,
+    "sha256": "93e95763d021fce086a5d167e958107b7f86fc12ea6a755c7db340f686b1891d"
+  },
+  "theta-512k.bin": {
+    "size": 524288,
+    "sha256": "53c6868d846a76199225bfe2795278238a8293105a9f9b9ed94f3b3f5458d40d"
+  }
+}
