@@ -6,7 +6,7 @@
  *   node worker.js --dir <cacheDir> --group <group> [--config <json>]
  *
  * Requests : {id, op, ...}        Replies: {id, ok, ...} / {id, ok:false, code, message}
- * Ops      : put get hold readHeld release slowput stats close
+ * Ops      : put get has hold readHeld release slowput stats reconfigure close
  * Progress : {type:'progress', key, written}  (during slowput)
  */
 import { openCache, type Artifact, type Cache } from '../src/index.js';
@@ -80,6 +80,10 @@ async function handle(
       const expected = makeArtifact(key, buf.length);
       return { hit: true, size: buf.length, intact: buf.equals(expected) };
     }
+    case 'has': {
+      const key = req['key'] as string;
+      return { present: await cache.has(key) };
+    }
     case 'hold': {
       const key = req['key'] as string;
       const artifact = await cache.get(key);
@@ -126,6 +130,17 @@ async function handle(
     }
     case 'stats': {
       return { stats: await cache.stats() };
+    }
+    case 'reconfigure': {
+      const config = req['config'] as { totalBudget: number; guarantees: Record<string, number> };
+      const res = await cache.reconfigure(config);
+      return {
+        changed: res.changed,
+        config: res.config,
+        requiredBytes: res.requiredBytes,
+        freedBytes: res.freedBytes,
+        reclaimed: res.reclaimed.map((e) => e.key),
+      };
     }
     case 'close': {
       await cache.close();

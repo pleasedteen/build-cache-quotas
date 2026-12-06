@@ -4,8 +4,8 @@
  * machine. Run with: npm run demo
  *
  * The scenario walks through borrowing, guaranteed writes, cross-group
- * reclamation, read leases, out-of-space signalling, paused transmission
- * and crash recovery — each step printed and checked.
+ * reclamation, read leases, out-of-space signalling, paused transmission,
+ * crash recovery and online quota adjustment — each step printed and checked.
  */
 import { fork, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
@@ -243,7 +243,49 @@ async function main(): Promise<void> {
   check('published artifacts of the killed process survive', await get(recovered, 'r1'));
   check('other group\'s artifacts survive too', await get(recovered, 'm6'));
 
-  section('7. final state');
+  section('7. online re-quota: one call shrinks total 1152 -> 768 KiB and both floors');
+  // Current occupancy after recovery: mainline m3,m4,m5 (384) + m6 (64) = 448;
+  // regression r1,r5,r6 = 384; total 832. New floors 320/448 sum to 768.
+  const NEW_CONFIG = {
+    totalBudget: 768 * KiB,
+    guarantees: { mainline: 320 * KiB, regression: 448 * KiB },
+  };
+  let reconf: { reclaimed?: string[]; requiredBytes?: number } = {};
+  try {
+    const res = await recovered.call('reconfigure', { config: NEW_CONFIG });
+    reconf = res as unknown as typeof reconf;
+    info(`[regression] reconfigure OK; reclaimed from the new borrow range: ${(reconf.reclaimed ?? []).join(', ') || '(none)'}`);
+  } catch (err) {
+    const code = (err as Error & { code?: string }).code;
+    check(`reconfigure succeeded (code=${code})`, false);
+  }
+  // Mainline's worker still holds the ORIGINAL handle from section 1 and was
+  // never restarted; its next stats call reloads the persisted quota.
+  const mlStats = await mainline.call('stats');
+  const ms = mlStats['stats'] as {
+    totalBudget: number;
+    guarantees: Record<string, number>;
+  };
+  check('long-lived mainline handle switches to the new total budget', ms.totalBudget === NEW_CONFIG.totalBudget);
+  check('long-lived mainline handle sees both new guarantees',
+    ms.guarantees['mainline'] === NEW_CONFIG.guarantees.mainline &&
+    ms.guarantees['regression'] === NEW_CONFIG.guarantees.regression);
+  check('scale-down reclaimed only the coldest entry inside the new mainline borrow range (m3)',
+    (reconf.reclaimed ?? []).join(',') === 'm3');
+  check('reclaimed m3 is now a miss for the long-lived mainline worker', !(await get(mainline, 'm3')));
+  // `has` does not refresh LRU access time, so m4 stays the coldest
+  // unaccessed mainline entry for the admission check below.
+  const m4Present = await mainline.call('has', { key: 'm4' });
+  check('healthy unrelated artifact m4 survives the resize', m4Present['present'] === true);
+
+  info('mainline publishes m7 (128 KiB) under the NEW quota: beyond its 320 KiB floor -> own coldest m4 reclaimed');
+  await put(mainline, 'm7', A);
+  check('new-quota admission reclaims mainline coldest m4', !(await get(mainline, 'm4')));
+  check('m7 is visible through the original mainline handle', await get(mainline, 'm7'));
+  await printStats(mainline);
+
+  section('8. final state');
+  await printStats(mainline);
   await printStats(recovered);
 
   await mainline.stop();

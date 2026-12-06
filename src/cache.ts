@@ -29,11 +29,17 @@ import {
   EntryMeta,
   LeaseRecord,
   planEvictions,
+  planResize,
+  QuotaAdjustment,
+  sameConfig,
   SessionRecord,
   StagingRecord,
   UsageSnapshot,
+  validateCacheConfig,
 } from './policy.js';
 import { cleanupSession, recover } from './recovery.js';
+import { recoverResizeTransactions } from './resize.js';
+import type { ResizeTxn } from './resize.js';
 
 export interface CacheOptions {
   /** Cache directory shared by all processes. */
@@ -55,7 +61,17 @@ export interface CacheOptions {
   lockTimeoutMs?: number;
   /** Age after which a lock whose owner died is broken. Default 30000 ms. */
   lockStaleMs?: number;
+  /**
+   * Testing hook invoked at durable phase boundaries of
+   * {@link Cache.reconfigure}. The callback may return a promise that stays
+   * pending to freeze the operation at that phase (used by kill-recovery
+   * tests). Production code never sets this.
+   */
+  onResizePhase?: (phase: ResizePhase) => void | Promise<void>;
 }
+
+/** Durable phases of a reconfigure transaction, in execution order. */
+export type ResizePhase = 'prepared' | 'reclaimed' | 'committed' | 'done';
 
 export interface PutResult {
   key: string;
@@ -63,6 +79,20 @@ export interface PutResult {
   size: number;
   /** True when the same content was already published under this key. */
   alreadyCached: boolean;
+}
+
+/** Outcome of a successful online quota adjustment. */
+export interface ReconfigureResult {
+  /** False when the requested config equals the persisted one (no-op). */
+  changed: boolean;
+  /** The config now persisted and used by this handle. */
+  config: CacheConfig;
+  /** Budgeted bytes the planner needed released to fit the new total. */
+  requiredBytes: number;
+  /** Bytes actually covered by the selected whole-entry victims. */
+  freedBytes: number;
+  /** Entries reclaimed by the adjustment, in coldest-first reclaim order. */
+  reclaimed: EntryMeta[];
 }
 
 export interface GroupStats {
@@ -112,20 +142,39 @@ interface Reservation {
 export class Cache {
   readonly dir: string;
   readonly group: string;
-  readonly config: CacheConfig;
+  /**
+   * Mutable cached view of the persisted config. Refreshed from
+   * `config.json` at the start of every locked metadata decision
+   * (stats / write admission / reconfigure), so a long-lived handle in a
+   * build process picks up an online quota change made by another process
+   * without being reopened.
+   */
+  private configValue: CacheConfig;
+
+  /**
+   * The quota configuration currently known to this handle (the same
+   * document returned by {@link Cache.stats}). It is refreshed lazily from
+   * disk; callers needing the latest across processes should use
+   * `stats()` or `reconfigure()`.
+   */
+  get config(): CacheConfig {
+    return this.configValue;
+  }
   private readonly layout: CacheLayout;
   private readonly session: string;
   private readonly now: () => number;
   private readonly lock: DirLock;
+  private readonly onResizePhase?: (phase: ResizePhase) => void | Promise<void>;
   private closed = false;
 
   constructor(options: CacheOptions, config: CacheConfig, session: string) {
     this.dir = options.dir;
     this.group = options.group;
-    this.config = config;
+    this.configValue = config;
     this.layout = layoutOf(options.dir);
     this.session = session;
     this.now = options.now ?? Date.now;
+    this.onResizePhase = options.onResizePhase;
     this.lock = new DirLock(
       this.layout.lockDir,
       session,
@@ -153,15 +202,19 @@ export class Cache {
     opts?: { size?: number },
   ): Promise<PutResult> {
     this.assertOpen();
+    // Pick up an online quota change made by another process before the
+    // local size sanity check; reserve() re-reads inside the lock and the
+    // admission decision itself always uses the latest persisted config.
+    await this.refreshConfig();
     const keyHash = keyHashOf(key);
     const declaredSize = Buffer.isBuffer(data) ? data.length : opts?.size;
     if (declaredSize === undefined) {
       throw new CacheError('E_CACHE_SIZE', `put("${key}"): stream puts require opts.size`);
     }
-    if (declaredSize > this.config.totalBudget) {
+    if (declaredSize > this.configValue.totalBudget) {
       throw new CacheError(
         'E_CACHE_SIZE',
-        `put("${key}"): ${declaredSize} bytes exceeds the total budget ${this.config.totalBudget}`,
+        `put("${key}"): ${declaredSize} bytes exceeds the total budget ${this.configValue.totalBudget}`,
       );
     }
 
@@ -262,11 +315,12 @@ export class Cache {
   async stats(): Promise<CacheStats> {
     this.assertOpen();
     return await this.lock.withLock(async () => {
+      await this.refreshConfig(); // other processes may have reconfigured
       const snap = await this.scanUsage();
       const groups: Record<string, GroupStats> = {};
-      for (const g of Object.keys(this.config.guarantees)) {
+      for (const g of Object.keys(this.configValue.guarantees)) {
         const own = snap.entries.filter((e) => e.group === g);
-        const borrowed = borrowedEntries(snap.entries, g, this.config.guarantees[g]!);
+        const borrowed = borrowedEntries(snap.entries, g, this.configValue.guarantees[g]!);
         groups[g] = {
           publishedBytes: own.reduce((n, e) => n + e.size, 0),
           publishedCount: own.length,
@@ -279,14 +333,143 @@ export class Cache {
       for (const e of snap.entries) used += e.size;
       for (const b of snap.stagingBytes.values()) used += b;
       return {
-        totalBudget: this.config.totalBudget,
-        guarantees: { ...this.config.guarantees },
+        totalBudget: this.configValue.totalBudget,
+        guarantees: { ...this.configValue.guarantees },
         usedBytes: used,
-        freeBytes: this.config.totalBudget - used,
+        freeBytes: this.configValue.totalBudget - used,
         trashBytes: snap.trashBytes,
         groups,
       };
     });
+  }
+
+  /**
+   * Online quota adjustment: change the total budget and every group's
+   * guarantee in ONE atomic switch. The new guarantees must sum exactly to
+   * the new total budget and the set of groups must stay the same.
+   *
+   * On a scale-down, reclamation is restricted to whole entries in the
+   * borrow range newly demarcated by the new guarantees (coldest
+   * successful-access first, active read leases skipped). The decision
+   * counts published objects plus admitted write reservations plus
+   * pending-cleanup trash; if the reclaimable candidates are insufficient
+   * it throws `QuotaResizeError` (code `E_CACHE_NOSPC`) BEFORE touching
+   * anything, so the old quota and all published entries remain.
+   *
+   * The switch is crash-atomic via a `resize/<id>.json` transaction: a
+   * process killed mid-adjustment is rolled back to the complete old state
+   * or completed to the complete new state by the next opener's recovery.
+   *
+   * Existing handles (in this and other processes) keep working: their
+   * next `stats()` or write admission reloads the persisted config. Writes
+   * with an already-admitted reservation are never cancelled and may
+   * finish committing under the new quota.
+   */
+  async reconfigure(next: QuotaAdjustment | CacheConfig): Promise<ReconfigureResult> {
+    this.assertOpen();
+    const newConfig: CacheConfig = {
+      version: 1,
+      totalBudget: next.totalBudget,
+      guarantees: { ...next.guarantees },
+    };
+    validateCacheConfig(newConfig);
+
+    return await this.lock.withLock(async () => {
+      const oldConfig = await this.refreshConfig();
+      if (sameConfig(oldConfig, newConfig)) {
+        return {
+          changed: false,
+          config: { ...newConfig, guarantees: { ...newConfig.guarantees } },
+          requiredBytes: 0,
+          freedBytes: 0,
+          reclaimed: [],
+        };
+      }
+      const oldGroups = Object.keys(oldConfig.guarantees).sort();
+      const newGroups = Object.keys(newConfig.guarantees).sort();
+      if (oldGroups.join('\u0000') !== newGroups.join('\u0000')) {
+        throw new ConfigError(
+          'reconfigure: the set of groups must remain unchanged ' +
+            `(old: ${oldGroups.join(', ') || '<none>'}; new: ${newGroups.join(', ') || '<none>'})`,
+        );
+      }
+
+      // Pure decision first: a failure throws before any filesystem mutation.
+      const snap = await this.scanUsage();
+      const plan = planResize(snap, oldConfig, newConfig);
+
+      const resizeId = randomUUID();
+      const txn: ResizeTxn = {
+        id: resizeId,
+        session: this.session,
+        pid: process.pid,
+        createdAt: this.now(),
+        oldConfig: JSON.parse(JSON.stringify(oldConfig)) as CacheConfig,
+        newConfig: JSON.parse(JSON.stringify(newConfig)) as CacheConfig,
+        steps: plan.evict.map((meta) => ({
+          meta: JSON.parse(JSON.stringify(meta)) as EntryMeta,
+          trashPath: path.join(this.layout.trashDir, `${meta.keyHash}.resize-${resizeId.slice(0, 8)}`),
+        })),
+      };
+      const txnPath = path.join(this.layout.resizeDir, `${resizeId}.json`);
+      await ensureDir(this.layout.resizeDir);
+      await writeFileAtomic(txnPath, JSON.stringify(txn, null, 2));
+      await this.emitResizePhase('prepared');
+
+      // Reclaim the planned whole entries: object -> resize-specific trash
+      // path first, then remove the index record. A crash between the two
+      // leaves a restorable transaction; recovery handles either order.
+      for (const step of txn.steps) {
+        try {
+          await fs.rename(this.objectPath(step.meta.keyHash), step.trashPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        }
+        await unlinkQuiet(this.indexPath(step.meta.keyHash));
+      }
+      await this.emitResizePhase('reclaimed');
+
+      // COMMIT POINT: atomically publish the new quota.
+      await writeFileAtomic(this.layout.configPath, JSON.stringify(newConfig, null, 2));
+      this.configValue = newConfig;
+      await this.emitResizePhase('committed');
+
+      // The reclaimed payloads (and any earlier pending-cleanup copies)
+      // are now safe to unlink. If we die first, recovery empties trash.
+      for (const name of await listDir(this.layout.trashDir)) {
+        await unlinkQuiet(path.join(this.layout.trashDir, name));
+      }
+      await unlinkQuiet(txnPath);
+      await this.emitResizePhase('done');
+
+      return {
+        changed: true,
+        config: { ...newConfig, guarantees: { ...newConfig.guarantees } },
+        requiredBytes: plan.requiredBytes,
+        freedBytes: plan.freedBytes,
+        reclaimed: plan.evict.map((e) => ({ ...e })),
+      };
+    });
+  }
+
+  /** Alias matching the "online quota adjustment" vocabulary. */
+  adjustQuota(next: QuotaAdjustment | CacheConfig): Promise<ReconfigureResult> {
+    return this.reconfigure(next);
+  }
+
+  /** Alias matching the scale-down/resize vocabulary. */
+  resizeQuota(next: QuotaAdjustment | CacheConfig): Promise<ReconfigureResult> {
+    return this.reconfigure(next);
+  }
+
+  /** Alias matching the persisted `config.json` vocabulary. */
+  updateConfig(next: QuotaAdjustment | CacheConfig): Promise<ReconfigureResult> {
+    return this.reconfigure(next);
+  }
+
+  /** Alias for callers that think in terms of setting group quotas. */
+  setQuota(next: QuotaAdjustment | CacheConfig): Promise<ReconfigureResult> {
+    return this.reconfigure(next);
   }
 
   /** Release this process's leases and unregister; in-flight puts are rolled back. */
@@ -309,6 +492,28 @@ export class Cache {
 
   private assertOpen(): void {
     if (this.closed) throw new CacheError('E_CACHE_CLOSED', 'cache handle is closed');
+  }
+
+  /**
+   * Read the persisted config and adopt it when another process (or this
+   * one via reconfigure) changed it. Called while holding the metadata lock
+   * for decisions; `put` also calls it outside the lock for its size check
+   * because the atomic config rename always yields a complete document.
+   */
+  private async refreshConfig(): Promise<CacheConfig> {
+    const persisted = await readJsonFile<CacheConfig>(this.layout.configPath);
+    if (!persisted) {
+      throw new ConfigError(`cache config at ${this.layout.configPath} is missing or unreadable`);
+    }
+    validateCacheConfig(persisted);
+    if (!sameConfig(persisted, this.configValue)) {
+      this.configValue = persisted;
+    }
+    return this.configValue;
+  }
+
+  private async emitResizePhase(phase: ResizePhase): Promise<void> {
+    if (this.onResizePhase) await this.onResizePhase(phase);
   }
 
   private indexPath(keyHash: string): string {
@@ -370,8 +575,9 @@ export class Cache {
     const trashed: string[] = [];
 
     await this.lock.withLock(async () => {
+      const config = await this.refreshConfig();
       const snap = await this.scanUsage();
-      const plan = planEvictions(snap, this.config, this.group, size);
+      const plan = planEvictions(snap, config, this.group, size);
       for (const victim of plan.evict) {
         // Object to trash first, then the index entry: a crash in between
         // leaves a dangling index record that `get` repairs, never an
@@ -512,7 +718,7 @@ export async function openCache(options: CacheOptions): Promise<Cache> {
   let config: CacheConfig;
   const existing = await readJsonFile<CacheConfig>(layout.configPath);
   if (existing) {
-    validateConfig(existing);
+    validateCacheConfig(existing);
     if (options.config) {
       const wanted: CacheConfig = { version: 1, ...options.config };
       if (JSON.stringify(existing) !== JSON.stringify(wanted)) {
@@ -528,7 +734,7 @@ export async function openCache(options: CacheOptions): Promise<Cache> {
       throw new ConfigError(`cache at ${options.dir} is not initialized; pass options.config`);
     }
     config = { version: 1, ...options.config };
-    validateConfig(config);
+    validateCacheConfig(config);
     await writeFileAtomic(layout.configPath, JSON.stringify(config, null, 2));
   }
   if (config.guarantees[options.group] === undefined) {
@@ -546,6 +752,9 @@ export async function openCache(options: CacheOptions): Promise<Cache> {
     options.lockTimeoutMs ?? 15_000,
   );
   await lock.withLock(async () => {
+    // Resolve an interrupted online reconfigure first: rollback may need
+    // payloads currently sitting in trash, so this precedes trash clearing.
+    await recoverResizeTransactions(layout);
     await recover(layout);
     const rec: SessionRecord = {
       pid: process.pid,
@@ -558,23 +767,4 @@ export async function openCache(options: CacheOptions): Promise<Cache> {
     );
   });
   return cache;
-}
-
-function validateConfig(config: CacheConfig): void {
-  if (!(config.totalBudget > 0)) {
-    throw new ConfigError(`totalBudget must be positive, got ${config.totalBudget}`);
-  }
-  const groups = Object.keys(config.guarantees ?? {});
-  if (groups.length === 0) throw new ConfigError('at least one group guarantee is required');
-  let sum = 0;
-  for (const g of groups) {
-    const v = config.guarantees[g]!;
-    if (!(v >= 0)) throw new ConfigError(`guarantee for group "${g}" must be >= 0, got ${v}`);
-    sum += v;
-  }
-  if (sum !== config.totalBudget) {
-    throw new ConfigError(
-      `group guarantees must sum to the total budget: ${sum} !== ${config.totalBudget}`,
-    );
-  }
 }

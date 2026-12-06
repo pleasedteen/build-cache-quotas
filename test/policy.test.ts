@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { OutOfSpaceError } from '../src/index.js';
-import { borrowedEntries, planEvictions } from '../src/policy.js';
+import { isOutOfSpace, OutOfSpaceError, QuotaResizeError } from '../src/index.js';
+import { borrowedEntries, planEvictions, planResize } from '../src/policy.js';
 import type { CacheConfig, EntryMeta, UsageSnapshot } from '../src/policy.js';
 
 function entry(group: string, key: string, size: number, lastAccess: number): EntryMeta {
@@ -149,4 +149,142 @@ test('staging reservations and trash consume the budget', () => {
     plan.evict.map((e) => e.key),
     ['m1'],
   );
+});
+
+// ---------------------------------------------------------------------------
+// planResize: online quota adjustment
+// ---------------------------------------------------------------------------
+
+const SHRINK_CONFIG: CacheConfig = {
+  version: 1,
+  totalBudget: 600,
+  guarantees: { mainline: 300, regression: 300 },
+};
+
+test('planResize: only the NEW guarantee borrow range is eligible, coldest first', () => {
+  const entries = [
+    entry('mainline', 'm1', 100, 1),
+    entry('mainline', 'm2', 100, 2),
+    entry('mainline', 'm3', 100, 3),
+    entry('regression', 'r1', 100, 4),
+    entry('regression', 'r2', 100, 5),
+    entry('regression', 'r3', 100, 6),
+    entry('regression', 'r4', 100, 7),
+    entry('regression', 'r5', 100, 8),
+    entry('regression', 'r6', 100, 9),
+  ];
+  // used = 900; new total 600 -> required 300. Mainline exactly fits its
+  // new 300 floor; regression's new borrow range is r1,r2,r3.
+  const plan = planResize(snapshot({ entries }), CONFIG, SHRINK_CONFIG);
+  assert.equal(plan.requiredBytes, 300);
+  assert.deepEqual(plan.candidates.map((e) => e.key), ['r1', 'r2', 'r3']);
+  assert.deepEqual(plan.evict.map((e) => e.key), ['r1', 'r2', 'r3']);
+  assert.equal(plan.freedBytes, 300);
+  assert.equal(plan.reclaimableBytes, 300);
+});
+
+test('planResize: candidates from both groups merge in global coldest order', () => {
+  const entries = [
+    entry('mainline', 'm1', 100, 1),
+    entry('mainline', 'm2', 100, 2),
+    entry('mainline', 'm3', 100, 3),
+    entry('regression', 'r1', 100, 4),
+    entry('regression', 'r2', 100, 5),
+    entry('regression', 'r3', 100, 6),
+    entry('regression', 'r4', 100, 7),
+    entry('regression', 'r5', 100, 8),
+    entry('regression', 'r6', 100, 9),
+  ];
+  // New floors 200/500 sum to 700. Mainline borrows m1; regression borrows r1.
+  const newConfig: CacheConfig = {
+    version: 1,
+    totalBudget: 700,
+    guarantees: { mainline: 200, regression: 500 },
+  };
+  const plan = planResize(snapshot({ entries }), CONFIG, newConfig);
+  assert.deepEqual(plan.candidates.map((e) => e.key), ['m1', 'r1']);
+  // used 900 - 700 = 200 required; m1 (100) then r1 (100) cover it.
+  assert.deepEqual(plan.evict.map((e) => e.key), ['m1', 'r1']);
+});
+
+test('planResize: leased candidates are skipped and insufficiency is a recognizable NOSPC error', () => {
+  const entries = [
+    entry('mainline', 'm1', 100, 1),
+    entry('regression', 'r1', 100, 2),
+    entry('regression', 'r2', 100, 3),
+    entry('regression', 'r3', 100, 4),
+  ];
+  const snap = snapshot({ entries, leased: new Set(['h:r1']) });
+  const newConfig: CacheConfig = {
+    version: 1,
+    totalBudget: 400,
+    guarantees: { mainline: 100, regression: 300 },
+  };
+  // New regression floor 300 with 300 published -> nothing borrowed;
+  // mainline fits 100. No candidates at all -> required = used(400)-400 = 0.
+  const ok = planResize(snap, CONFIG, newConfig);
+  assert.deepEqual(ok.evict, []);
+
+  // Tighter shrink where r1 (coldest new-borrow candidate) is leased.
+  const tight: CacheConfig = {
+    version: 1,
+    totalBudget: 200,
+    guarantees: { mainline: 100, regression: 100 },
+  };
+  // used = 400 -> required 200. New regression borrow range: r1,r2
+  // (300 published beyond the 100 floor after whole-entry walk); r1 leased.
+  assert.throws(
+    () => planResize(snap, CONFIG, tight),
+    (err: unknown) =>
+      err instanceof QuotaResizeError &&
+      err instanceof OutOfSpaceError &&
+      isOutOfSpace(err) &&
+      (err as QuotaResizeError).code === 'E_CACHE_NOSPC' &&
+      err.requiredBytes === 200 &&
+      err.reclaimableBytes === 100,
+  );
+});
+
+test('planResize: staging reservations and trash are counted before judging sufficiency', () => {
+  const entries = [
+    entry('mainline', 'm1', 100, 1),
+    entry('regression', 'r1', 100, 2),
+    entry('regression', 'r2', 100, 3),
+    entry('regression', 'r3', 100, 4),
+  ];
+  const snap = snapshot({
+    entries,
+    stagingBytes: new Map([['regression', 150]]),
+    trashBytes: 50,
+    leased: new Set(['h:r1']),
+  });
+  const newConfig: CacheConfig = {
+    version: 1,
+    totalBudget: 300,
+    guarantees: { mainline: 150, regression: 150 },
+  };
+  // used = 400 objects + 150 reservations + 50 trash = 600; required = 300.
+  // New regression borrow range is r1,r2; r1 leased -> reclaimable only r2 = 100.
+  assert.throws(
+    () => planResize(snap, CONFIG, newConfig),
+    (err: unknown) =>
+      err instanceof QuotaResizeError &&
+      err.requiredBytes === 300 &&
+      err.reclaimableBytes === 100 &&
+      (err as QuotaResizeError).oldConfig === CONFIG &&
+      (err as QuotaResizeError).newConfig === newConfig,
+  );
+});
+
+test('planResize: expansion needs no reclamation', () => {
+  const entries = [entry('mainline', 'm1', 100, 1), entry('regression', 'r1', 100, 2)];
+  const expanded: CacheConfig = {
+    version: 1,
+    totalBudget: 2000,
+    guarantees: { mainline: 1000, regression: 1000 },
+  };
+  const plan = planResize(snapshot({ entries }), CONFIG, expanded);
+  assert.equal(plan.requiredBytes, 0);
+  assert.deepEqual(plan.candidates, []);
+  assert.deepEqual(plan.evict, []);
 });
