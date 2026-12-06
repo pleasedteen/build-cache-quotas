@@ -27,6 +27,14 @@ export interface StagingRecord {
 
 export interface SessionRecord {
   pid: number;
+  /**
+   * Process start time (/proc/<pid>/stat starttime on Linux) recorded at
+   * registration. Together with `pid` it distinguishes the original session
+   * process from an unrelated process that inherited a recycled pid.
+   * Absent on records written by older versions; liveness then falls back
+   * to plain pid probing.
+   */
+  pidStart?: number | null;
   group: string;
   startedAt: number;
 }

@@ -33,7 +33,8 @@ import {
   StagingRecord,
   UsageSnapshot,
 } from './policy.js';
-import { cleanupSession, recover } from './recovery.js';
+import { cleanupSession, reconcileUnfinished, recover } from './recovery.js';
+import { processStartTime } from './process.js';
 
 export interface CacheOptions {
   /** Cache directory shared by all processes. */
@@ -53,7 +54,12 @@ export interface CacheOptions {
   now?: () => number;
   /** Max time to wait for the metadata lock. Default 15000 ms. */
   lockTimeoutMs?: number;
-  /** Age after which a lock whose owner died is broken. Default 30000 ms. */
+  /**
+   * Age threshold used only as a last-resort break for a lock whose owner
+   * record is missing/unreadable. A lock whose owner process is alive (even
+   * paused past this age) is never broken; a dead or pid-reused owner is
+   * detected immediately via pid + process start time. Default 30000 ms.
+   */
   lockStaleMs?: number;
 }
 
@@ -370,6 +376,11 @@ export class Cache {
     const trashed: string[] = [];
 
     await this.lock.withLock(async () => {
+      // Admission-time recovery for this long-lived handle: reap dead
+      // peer sessions (even when their pid was recycled) and drop leftover
+      // trash before accounting. Live paused sessions keep their
+      // reservations and leases. Only unfinished-operation state is touched.
+      await reconcileUnfinished(this.layout);
       const snap = await this.scanUsage();
       const plan = planEvictions(snap, this.config, this.group, size);
       for (const victim of plan.evict) {
@@ -503,7 +514,10 @@ export class Cache {
 /**
  * Open (and if needed initialize) a shared cache directory. Opening runs
  * crash recovery: staging payloads and read leases of dead processes are
- * cleaned up; intact published artifacts are always kept.
+ * cleaned up; intact published artifacts are always kept. The same
+ * dead-session reconciliation also runs on every later write admission of
+ * a long-lived handle, so peers that died (including after pid reuse) are
+ * reclaimed without reopening the directory.
  */
 export async function openCache(options: CacheOptions): Promise<Cache> {
   const layout = layoutOf(options.dir);
@@ -549,6 +563,7 @@ export async function openCache(options: CacheOptions): Promise<Cache> {
     await recover(layout);
     const rec: SessionRecord = {
       pid: process.pid,
+      pidStart: processStartTime(process.pid),
       group: options.group,
       startedAt: Date.now(),
     };
