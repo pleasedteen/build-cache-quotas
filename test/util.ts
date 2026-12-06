@@ -1,3 +1,4 @@
+import { fork, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -58,4 +59,75 @@ export function makeClock(start = 1_000_000): { now: () => number; tick: (ms?: n
       t += ms;
     },
   };
+}
+
+const CRASH_WRITER = fileURLToPath(new URL('../testhelpers/crash-writer.js', import.meta.url));
+
+/**
+ * Start the crash-writer helper process and wait until it prints one of
+ * its markers (`WRITING`, `HELD yes`, `COMMITTED`, ...).
+ */
+export function spawnCacheHelper(
+  args: string[],
+): { child: ChildProcess; waitFor: (marker: string) => Promise<void> } {
+  const child = fork(CRASH_WRITER, args, { stdio: ['ignore', 'pipe', 'inherit', 'ipc'] });
+  let output = '';
+  const waiters: { marker: string; resolve: () => void }[] = [];
+  child.stdout!.on('data', (chunk: Buffer) => {
+    output += chunk.toString();
+    for (const w of [...waiters]) {
+      if (output.includes(w.marker)) {
+        waiters.splice(waiters.indexOf(w), 1);
+        w.resolve();
+      }
+    }
+  });
+  return {
+    child,
+    waitFor: (marker: string) =>
+      new Promise<void>((resolve, reject) => {
+        if (output.includes(marker)) return resolve();
+        waiters.push({ marker, resolve });
+        child.on('exit', (code) => {
+          if (!output.includes(marker)) {
+            reject(new Error(`helper exited (${code}) before "${marker}"; output: ${output}`));
+          }
+        });
+      }),
+  };
+}
+
+/** SIGKILL a helper process and wait for it to be gone. */
+export function killHelper(child: ChildProcess): Promise<void> {
+  return new Promise((resolve) => {
+    child.once('exit', () => resolve());
+    child.kill('SIGKILL');
+  });
+}
+
+/** Read the on-disk index record of a key (null when absent). */
+export function readIndexMeta(
+  dir: string,
+  key: string,
+): { objectName?: string; keyHash: string; digest: string; size: number } | null {
+  const p = path.join(dir, 'index', `${sha256(Buffer.from(key, 'utf8'))}.json`);
+  try {
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/** Flip the first byte of a stored payload in place (same length). */
+export function corruptObject(dir: string, objectName: string): void {
+  const p = path.join(dir, 'objects', objectName);
+  const fd = fs.openSync(p, 'r+');
+  try {
+    const one = Buffer.alloc(1);
+    fs.readSync(fd, one, 0, 1, 0);
+    one[0] = one[0]! ^ 0xff;
+    fs.writeSync(fd, one, 0, 1, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
 }

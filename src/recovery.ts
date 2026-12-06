@@ -8,7 +8,13 @@ import {
   unlinkQuiet,
 } from './fsutil.js';
 import { CacheLayout } from './layout.js';
-import { SessionRecord, StagingRecord } from './policy.js';
+import {
+  leaseObjectName,
+  LeaseRecord,
+  RetiredRecord,
+  SessionRecord,
+  StagingRecord,
+} from './policy.js';
 
 /**
  * Crash recovery. Runs while holding the cache lock, typically right after
@@ -37,6 +43,11 @@ export async function recover(layout: CacheLayout): Promise<{ reclaimedSessions:
   for (const name of await listDir(layout.trashDir)) {
     await unlinkQuiet(path.join(layout.trashDir, name));
   }
+
+  // Corrupt payloads kept alive for readers that were just recovered as
+  // dead can now be dropped. Payloads still leased by a live session stay
+  // budgeted until their owner releases them.
+  await cleanupRetired(layout);
 
   return { reclaimedSessions: reclaimed };
 }
@@ -69,4 +80,31 @@ export async function cleanupSession(layout: CacheLayout, sessionId: string): Pr
   }
   await rmrfQuiet(stagingDir);
   await rmrfQuiet(path.join(layout.leasesDir, sessionId));
+}
+
+/**
+ * Remove retired (corrupt, replaced) payloads that no live lease pins
+ * anymore. A retired payload is budgeted until the last reader that holds
+ * a path to it releases; dead sessions were already stripped of their
+ * leases by `recover`/`cleanupSession`. Must run under the cache lock.
+ */
+export async function cleanupRetired(layout: CacheLayout): Promise<void> {
+  const pinned = new Set<string>();
+  for (const sessionDir of await listDir(layout.leasesDir)) {
+    const dir = path.join(layout.leasesDir, sessionDir);
+    for (const name of await listDir(dir)) {
+      if (!name.endsWith('.json')) continue;
+      const rec = await readJsonFile<LeaseRecord>(path.join(dir, name));
+      if (rec) pinned.add(leaseObjectName(rec));
+    }
+  }
+
+  for (const name of await listDir(layout.retiredDir)) {
+    if (!name.endsWith('.json')) continue;
+    const rec = await readJsonFile<RetiredRecord>(path.join(layout.retiredDir, name));
+    if (!rec) continue;
+    if (pinned.has(rec.objectName)) continue; // still readable through an old lease
+    await unlinkQuiet(path.join(layout.objectsDir, rec.objectName));
+    await unlinkQuiet(path.join(layout.retiredDir, name));
+  }
 }

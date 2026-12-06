@@ -21,19 +21,22 @@ import {
   writeFileAtomic,
   writeStreaming,
 } from './fsutil.js';
-import { allDirs, CacheLayout, keyHashOf, layoutOf } from './layout.js';
+import { allDirs, CacheLayout, keyHashOf, layoutOf, objectNameOf } from './layout.js';
 import { DirLock } from './lock.js';
 import {
   borrowedEntries,
   CacheConfig,
+  entryObjectName,
   EntryMeta,
+  leaseObjectName,
   LeaseRecord,
   planEvictions,
+  RetiredRecord,
   SessionRecord,
   StagingRecord,
   UsageSnapshot,
 } from './policy.js';
-import { cleanupSession, recover } from './recovery.js';
+import { cleanupRetired, cleanupSession, recover } from './recovery.js';
 
 export interface CacheOptions {
   /** Cache directory shared by all processes. */
@@ -78,6 +81,8 @@ export interface CacheStats {
   guarantees: Record<string, number>;
   usedBytes: number;
   freeBytes: number;
+  /** Bytes of corrupt payloads kept alive only for readers holding a lease. */
+  retiredBytes: number;
   trashBytes: number;
   groups: Record<string, GroupStats>;
 }
@@ -93,7 +98,11 @@ export interface Artifact {
   read(): Promise<Buffer>;
   /** Digest-verify the payload in place; marks a successful access. */
   verify(): Promise<void>;
-  /** Mark a successful access without hashing (caller consumed `path`). */
+  /**
+   * Mark a successful access after the caller consumed `path`. The payload
+   * is digest-verified first: a corrupt payload is never a hit (and throws
+   * a DigestMismatchError). Only this artifact's payload is affected.
+   */
   confirm(): Promise<void>;
   /** Stream the payload; call `verify()`/`confirm()` afterwards to mark a hit. */
   createReadStream(): Readable;
@@ -104,6 +113,7 @@ export interface Artifact {
 interface Reservation {
   writeId: string;
   keyHash: string;
+  objectName: string;
   tmpPath: string;
   objectPath: string;
   recordPath: string;
@@ -165,17 +175,21 @@ export class Cache {
       );
     }
 
-    // Fast path for buffers: identical content already published?
+    // Fast path for buffers: identical content already published *and
+    // still verifiable*? A digest match against the input is only trusted
+    // together with the recorded digest AND a verified payload. Corrupt
+    // payloads must not turn an identical re-publish into a hit.
     if (Buffer.isBuffer(data)) {
       const digest = sha256OfBuffer(data);
       const existing = await this.entry(keyHash);
       if (existing) {
         if (existing.digest !== digest) throw new KeyConflictError(key);
-        await this.markAccess(keyHash);
-        return { key, digest, size: existing.size, alreadyCached: true };
+        if (await this.payloadIntact(existing)) {
+          await this.markAccess(keyHash);
+          return { key, digest, size: existing.size, alreadyCached: true };
+        }
+        // Corrupt: retire it below, then publish a fresh copy.
       }
-    } else if (await pathExists(this.indexPath(keyHash))) {
-      // Stream re-put of an existing key: resolve after hashing below.
     }
 
     const reservation = await this.reserve(key, keyHash, declaredSize);
@@ -196,14 +210,27 @@ export class Cache {
 
     const existing = await this.entry(keyHash);
     if (existing) {
-      await this.abort(reservation);
-      if (existing.digest !== written.digest) throw new KeyConflictError(key);
-      await this.markAccess(keyHash);
-      return { key, digest: written.digest, size: existing.size, alreadyCached: true };
+      if (existing.digest !== written.digest) {
+        await this.abort(reservation);
+        throw new KeyConflictError(key);
+      }
+      // Identical content: only an idempotent hit if the stored payload
+      // still passes digest verification; otherwise it is corrupt and the
+      // freshly written copy replaces it.
+      if (await this.payloadIntact(existing)) {
+        await this.abort(reservation);
+        await this.markAccess(keyHash);
+        return { key, digest: written.digest, size: existing.size, alreadyCached: true };
+      }
     }
 
-    await this.commit(reservation, key, written);
-    return { key, digest: written.digest, size: written.size, alreadyCached: false };
+    const result = await this.commit(reservation, key, written);
+    return {
+      key,
+      digest: written.digest,
+      size: written.size,
+      alreadyCached: result.alreadyCached,
+    };
   }
 
   /**
@@ -218,7 +245,8 @@ export class Cache {
     return await this.lock.withLock(async () => {
       const meta = await this.entry(keyHash);
       if (!meta) return null;
-      const objectPath = this.objectPath(keyHash);
+      const objectName = entryObjectName(meta);
+      const objectPath = this.objectPath(objectName);
       if (!(await pathExists(objectPath))) {
         // Payload lost (e.g. crash mid-reclaim): drop the dangling entry.
         await unlinkQuiet(this.indexPath(keyHash));
@@ -228,6 +256,7 @@ export class Cache {
       const lease: LeaseRecord = {
         key,
         keyHash,
+        objectName,
         session: this.session,
         pid: process.pid,
         createdAt: this.now(),
@@ -237,7 +266,7 @@ export class Cache {
         path.join(this.layout.leasesDir, this.session, `${leaseId}.json`),
         JSON.stringify(lease),
       );
-      return this.makeArtifact(meta, objectPath, leaseId);
+      return this.makeArtifact(meta, objectName, objectPath, leaseId);
     });
   }
 
@@ -275,7 +304,8 @@ export class Cache {
           borrowedCount: borrowed.length,
         };
       }
-      let used = snap.trashBytes;
+      const retiredBytes = snap.retiredBytes ?? 0;
+      let used = snap.trashBytes + retiredBytes;
       for (const e of snap.entries) used += e.size;
       for (const b of snap.stagingBytes.values()) used += b;
       return {
@@ -283,6 +313,7 @@ export class Cache {
         guarantees: { ...this.config.guarantees },
         usedBytes: used,
         freeBytes: this.config.totalBudget - used,
+        retiredBytes,
         trashBytes: snap.trashBytes,
         groups,
       };
@@ -296,6 +327,7 @@ export class Cache {
     try {
       await this.lock.withLock(async () => {
         await cleanupSession(this.layout, this.session);
+        await cleanupRetired(this.layout);
         await unlinkQuiet(path.join(this.layout.sessionsDir, `${this.session}.json`));
       });
     } catch (err) {
@@ -315,8 +347,22 @@ export class Cache {
     return path.join(this.layout.indexDir, `${keyHash}.json`);
   }
 
-  private objectPath(keyHash: string): string {
-    return path.join(this.layout.objectsDir, keyHash);
+  private objectPath(objectName: string): string {
+    return path.join(this.layout.objectsDir, objectName);
+  }
+
+  private retiredPath(objectName: string): string {
+    return path.join(this.layout.retiredDir, `${objectName}.json`);
+  }
+
+  /** True when the entry's payload still passes digest verification. */
+  private async payloadIntact(meta: EntryMeta): Promise<boolean> {
+    const objectPath = this.objectPath(entryObjectName(meta));
+    try {
+      return (await sha256OfFile(objectPath)) === meta.digest;
+    } catch {
+      return false; // missing payload is just as unusable as a corrupt one
+    }
   }
 
   private async entry(keyHash: string): Promise<EntryMeta | null> {
@@ -329,6 +375,13 @@ export class Cache {
       if (!name.endsWith('.json')) continue;
       const meta = await readJsonFile<EntryMeta>(path.join(this.layout.indexDir, name));
       if (meta) entries.push(meta);
+    }
+
+    let retiredBytes = 0;
+    for (const name of await listDir(this.layout.retiredDir)) {
+      if (!name.endsWith('.json')) continue;
+      const rec = await readJsonFile<RetiredRecord>(path.join(this.layout.retiredDir, name));
+      if (rec) retiredBytes += rec.size;
     }
 
     const stagingBytes = new Map<string, number>();
@@ -348,12 +401,12 @@ export class Cache {
       for (const name of await listDir(dir)) {
         if (!name.endsWith('.json')) continue;
         const rec = await readJsonFile<LeaseRecord>(path.join(dir, name));
-        if (rec) leased.add(rec.keyHash);
+        if (rec) leased.add(leaseObjectName(rec));
       }
     }
 
     const trashBytes = await dirSizeBytes(this.layout.trashDir);
-    return { entries, stagingBytes, trashBytes, leased };
+    return { entries, stagingBytes, retiredBytes, trashBytes, leased };
   }
 
   /**
@@ -363,22 +416,55 @@ export class Cache {
    */
   private async reserve(key: string, keyHash: string, size: number): Promise<Reservation> {
     const writeId = randomUUID();
+    const objectName = objectNameOf(keyHash, writeId);
     const stagingDir = path.join(this.layout.stagingDir, this.session);
     const tmpPath = path.join(stagingDir, `${writeId}.tmp`);
-    const objectPath = this.objectPath(keyHash);
+    const objectPath = this.objectPath(objectName);
     const recordPath = path.join(stagingDir, `${writeId}.json`);
     const trashed: string[] = [];
 
+    // Digest-verify the incumbent outside the metadata lock (payloads can
+    // be large); no lock is held while hashing.
+    const pre = await this.entry(keyHash);
+    const preIntact = pre === null ? false : await this.payloadIntact(pre);
+
     await this.lock.withLock(async () => {
+      // A corrupt incumbent is not an idempotent hit: take it out of service
+      // up front so replacing it does not need space for both copies (an
+      // incumbent still pinned by a reader stays budgeted as retired). If
+      // the incumbent changed under us, leave the new one alone.
+      const existing = await this.entry(keyHash);
+      if (
+        existing &&
+        pre &&
+        entryObjectName(existing) === entryObjectName(pre) &&
+        existing.digest === pre.digest &&
+        !preIntact
+      ) {
+        await unlinkQuiet(this.indexPath(keyHash));
+        const trashPath = await this.retirePayload(existing);
+        // An unpinned corrupt copy is gone for good: unlink it now so the
+        // space it held is available to the replacement in the plan below.
+        // (Its trash path would otherwise still be counted as budgeted.)
+        if (trashPath) await unlinkQuiet(trashPath);
+      }
+
       const snap = await this.scanUsage();
-      const plan = planEvictions(snap, this.config, this.group, size);
+      const plan = planEvictions(snap, this.config, this.group, size, {
+        // A write may never reclaim the very entry it is re-publishing.
+        excludeKeyHash: keyHash,
+      });
       for (const victim of plan.evict) {
-        // Object to trash first, then the index entry: a crash in between
+        // Payload to trash first, then the index entry: a crash in between
         // leaves a dangling index record that `get` repairs, never an
         // untracked payload.
-        const trashPath = path.join(this.layout.trashDir, victim.keyHash);
+        const victimObject = entryObjectName(victim);
+        const trashPath = path.join(
+          this.layout.trashDir,
+          `${victim.keyHash}.${randomUUID().slice(0, 8)}`,
+        );
         try {
-          await fs.rename(this.objectPath(victim.keyHash), trashPath);
+          await fs.rename(this.objectPath(victimObject), trashPath);
           trashed.push(trashPath);
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
@@ -405,15 +491,21 @@ export class Cache {
     // empties the trash.
     for (const p of trashed) await unlinkQuiet(p);
 
-    return { writeId, keyHash, tmpPath, objectPath, recordPath };
+    return { writeId, keyHash, objectName, tmpPath, objectPath, recordPath };
   }
 
-  /** Atomically publish a fully written payload and register the entry. */
+  /**
+   * Atomically publish a fully written payload and register the entry. If
+   * an identical entry reappeared in the meantime it is an idempotent hit
+   * only when its payload verifies; a corrupt payload is retired here and
+   * replaced by the freshly written copy.
+   */
   private async commit(
     reservation: Reservation,
     key: string,
     written: { size: number; digest: string },
-  ): Promise<void> {
+  ): Promise<{ alreadyCached: boolean }> {
+    const objectName = reservation.objectName;
     const now = this.now();
     const meta: EntryMeta = {
       key,
@@ -421,14 +513,81 @@ export class Cache {
       group: this.group,
       size: written.size,
       digest: written.digest,
+      objectName,
       createdAt: now,
       lastAccess: now, // publishing counts as a successful access
     };
+    let retiredNow: string | null = null;
+    let alreadyCached = false;
+
+    // Verify a concurrently published identical entry outside the lock.
+    const pre = await this.entry(reservation.keyHash);
+    const preIntact = pre === null ? false : await this.payloadIntact(pre);
+
     await this.lock.withLock(async () => {
-      await fs.rename(reservation.tmpPath, reservation.objectPath);
+      const current = await this.entry(reservation.keyHash);
+      if (current) {
+        if (current.digest !== written.digest) {
+          await unlinkQuiet(reservation.tmpPath);
+          await unlinkQuiet(reservation.recordPath);
+          throw new KeyConflictError(key);
+        }
+        // Only trust the pre-check when the entry is still the same copy.
+        const same = pre !== null && entryObjectName(current) === entryObjectName(pre);
+        const intact = same ? preIntact : await this.payloadIntact(current);
+        if (intact) {
+          await unlinkQuiet(reservation.tmpPath);
+          await unlinkQuiet(reservation.recordPath);
+          alreadyCached = true;
+          return;
+        }
+        // The stored copy is corrupt: retire it (readers may still hold a
+        // path to it) and publish the fresh copy in its place. No new
+        // reader can reach it once the index entry is gone.
+        await unlinkQuiet(this.indexPath(reservation.keyHash));
+        retiredNow = await this.retirePayload(current);
+      }
+      await fs.rename(reservation.tmpPath, this.objectPath(objectName));
       await writeFileAtomic(this.indexPath(reservation.keyHash), JSON.stringify(meta));
       await unlinkQuiet(reservation.recordPath);
     });
+
+    if (retiredNow) await unlinkQuiet(retiredNow);
+    return { alreadyCached };
+  }
+
+  /**
+   * Take an out-of-service payload out of the budget. If live readers
+   * still hold a lease on it, it is kept (and budgeted) under a retired
+   * record until the last lease ends; otherwise it is moved to trash.
+   * Returns a trash path to unlink, or null when the payload is kept for
+   * old readers. Must run under the lock.
+   */
+  private async retirePayload(meta: EntryMeta): Promise<string | null> {
+    const objectName = entryObjectName(meta);
+    if (await pathExists(this.retiredPath(objectName))) return null; // already tracked
+    if (!(await pathExists(this.objectPath(objectName)))) return null;
+    const record: RetiredRecord = {
+      objectName,
+      keyHash: meta.keyHash,
+      group: meta.group,
+      size: meta.size,
+      digest: meta.digest,
+      createdAt: this.now(),
+    };
+    if (await this.anyLeaseFor(objectName)) {
+      await writeFileAtomic(this.retiredPath(objectName), JSON.stringify(record));
+      return null;
+    }
+    const trashName = `${objectName}.${randomUUID().slice(0, 8)}`;
+    const trashPath = path.join(this.layout.trashDir, trashName);
+    try {
+      await fs.rename(this.objectPath(objectName), trashPath);
+      return trashPath;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      return null;
+    }
   }
 
   /** Roll back an admitted write that failed before committing. */
@@ -437,30 +596,95 @@ export class Cache {
     await unlinkQuiet(reservation.recordPath);
   }
 
-  private async markAccess(keyHash: string): Promise<void> {
+  /**
+   * Refresh the entry's last successful access. When `objectName` is given
+   * (an artifact handle) the update only applies if the index still
+   * publishes that exact payload: an old handle can never refresh a newer
+   * copy published after its payload was retired.
+   */
+  private async markAccess(keyHash: string, objectName?: string): Promise<void> {
     await this.lock.withLock(async () => {
       const meta = await this.entry(keyHash);
       if (!meta) return;
+      if (objectName !== undefined && entryObjectName(meta) !== objectName) return;
       meta.lastAccess = this.now();
       await writeFileAtomic(this.indexPath(keyHash), JSON.stringify(meta));
     });
   }
 
-  /** A verified-corrupt entry is not a hit; remove it so future lookups miss cleanly. */
-  private async removeCorrupt(keyHash: string): Promise<void> {
-    const trashPath = path.join(this.layout.trashDir, keyHash);
+  /**
+   * A verified-corrupt payload is not a hit. Holds only if this handle's
+   * payload is still the published one: then the index entry is removed so
+   * new lookups miss, and the payload is retired. An old handle can only
+   * ever affect its own retired copy, never the replacement.
+   */
+  private async removeCorrupt(meta: EntryMeta): Promise<void> {
+    const objectName = entryObjectName(meta);
+    let trashPath: string | null = null;
     await this.lock.withLock(async () => {
-      try {
-        await fs.rename(this.objectPath(keyHash), trashPath);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      const current = await this.entry(meta.keyHash);
+      if (
+        current &&
+        entryObjectName(current) === objectName &&
+        current.digest === meta.digest
+      ) {
+        await unlinkQuiet(this.indexPath(meta.keyHash));
+        // No new reader can reach the retired payload once the entry is
+        // gone, so only leases that already pinned it keep it alive.
+        trashPath = await this.retirePayload(meta);
+        return;
       }
-      await unlinkQuiet(this.indexPath(keyHash));
+      // Not the published copy anymore: it was replaced or retired earlier.
+      // Cleaning it up is this handle's own concern; it never touches the
+      // replacement.
+      trashPath = await this.retirePayload(meta);
     });
-    await unlinkQuiet(trashPath);
+    if (trashPath) await unlinkQuiet(trashPath);
   }
 
-  private makeArtifact(meta: EntryMeta, objectPath: string, leaseId: string): Artifact {
+  /** True if any live lease in the cache pins this payload. */
+  private async anyLeaseFor(objectName: string): Promise<boolean> {
+    for (const sessionDir of await listDir(this.layout.leasesDir)) {
+      const dir = path.join(this.layout.leasesDir, sessionDir);
+      for (const name of await listDir(dir)) {
+        if (!name.endsWith('.json')) continue;
+        const rec = await readJsonFile<LeaseRecord>(path.join(dir, name));
+        if (rec && leaseObjectName(rec) === objectName) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Drop a retired payload once no live lease references it anymore.
+   * Called when a lease is released. Returns nothing; the payload is
+   * moved to trash under the lock and unlinked outside it.
+   */
+  private async finalizeRetired(objectName: string): Promise<void> {
+    if (!(await pathExists(this.retiredPath(objectName)))) return;
+    let trashPath: string | null = null;
+    await this.lock.withLock(async () => {
+      if (await this.anyLeaseFor(objectName)) return;
+      await unlinkQuiet(this.retiredPath(objectName));
+      const name = `${objectName}.${randomUUID().slice(0, 8)}`;
+      trashPath = path.join(this.layout.trashDir, name);
+      try {
+        await fs.rename(this.objectPath(objectName), trashPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        trashPath = null;
+      }
+    });
+    if (trashPath) await unlinkQuiet(trashPath);
+  }
+
+
+  private makeArtifact(
+    meta: EntryMeta,
+    objectName: string,
+    objectPath: string,
+    leaseId: string,
+  ): Artifact {
     const leasePath = path.join(this.layout.leasesDir, this.session, `${leaseId}.json`);
     let released = false;
     const self = this;
@@ -472,21 +696,27 @@ export class Cache {
       async read(): Promise<Buffer> {
         const buf = await fs.readFile(objectPath);
         if (sha256OfBuffer(buf) !== meta.digest) {
-          await self.removeCorrupt(meta.keyHash);
+          await self.removeCorrupt(meta);
           throw new DigestMismatchError(meta.key);
         }
-        await self.markAccess(meta.keyHash);
+        await self.markAccess(meta.keyHash, objectName);
         return buf;
       },
       async verify(): Promise<void> {
         if ((await sha256OfFile(objectPath)) !== meta.digest) {
-          await self.removeCorrupt(meta.keyHash);
+          await self.removeCorrupt(meta);
           throw new DigestMismatchError(meta.key);
         }
-        await self.markAccess(meta.keyHash);
+        await self.markAccess(meta.keyHash, objectName);
       },
       async confirm(): Promise<void> {
-        await self.markAccess(meta.keyHash);
+        // Confirming counts as a hit only when the held payload still
+        // passes digest verification.
+        if (!(await self.payloadAtPathIntact(objectPath, meta.digest))) {
+          await self.removeCorrupt(meta);
+          throw new DigestMismatchError(meta.key);
+        }
+        await self.markAccess(meta.keyHash, objectName);
       },
       createReadStream(): Readable {
         return createReadStream(objectPath);
@@ -495,8 +725,17 @@ export class Cache {
         if (released) return;
         released = true;
         await unlinkQuiet(leasePath);
+        await self.finalizeRetired(objectName);
       },
     };
+  }
+
+  private async payloadAtPathIntact(objectPath: string, digest: string): Promise<boolean> {
+    try {
+      return (await sha256OfFile(objectPath)) === digest;
+    } catch {
+      return false;
+    }
   }
 }
 

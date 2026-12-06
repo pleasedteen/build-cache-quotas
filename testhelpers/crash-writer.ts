@@ -9,10 +9,21 @@
  *   hold <dir> <group> <key>
  *       Open the cache, take a read lease on <key>, print HELD yes|no and
  *       stay alive until killed.
+ *   confirm <dir> <group> <key>
+ *       Open the cache, hold a lease on <key>, print CONFIRMED <hit> after
+ *       confirm(), then keep the lease until killed. (exit <code>|release)
+ *   getcorrupt <dir> <group> <key>
+ *       Open the cache, take a lease on <key>, corrupt the leased payload
+ *       on disk (same length), print CORRUPTED, then read it back and
+ *       print RESULT hit|miss, keep the lease and stay alive.
+ *   release <dir> <group> <key>
+ *       Open the cache, take a lease on <key>, print HELD yes|no, release
+ *       it again and print RELEASED. (For leased code paths without kill.)
  */
 import { openCache } from '../src/index.js';
 import { Readable } from 'node:stream';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 
 function content(seed: string, size: number): Buffer {
   const out: Buffer[] = [];
@@ -64,6 +75,60 @@ async function main(): Promise<void> {
     console.log(`HELD ${artifact ? 'yes' : 'no'}`);
     // Keep the lease until killed.
     setInterval(() => {}, 1000);
+    return;
+  }
+
+  if (mode === 'confirm') {
+    const artifact = await cache.get(key);
+    console.log(`HELD ${artifact ? 'yes' : 'no'}`);
+    if (artifact) {
+      try {
+        await artifact.confirm();
+        console.log('CONFIRMED yes');
+      } catch (err) {
+        console.log(`CONFIRMED no ${(err as Error & { code?: string }).code ?? 'error'}`);
+      }
+    } else {
+      console.log('CONFIRMED no miss');
+    }
+    console.log('DONE');
+    await cache.close();
+    return;
+  }
+
+  if (mode === 'getcorrupt') {
+    const artifact = await cache.get(key);
+    console.log(`HELD ${artifact ? 'yes' : 'no'}`);
+    if (!artifact) {
+      console.log('CORRUPTED no');
+      return;
+    }
+    const one = Buffer.alloc(1);
+    const fd = fs.openSync(artifact.path, 'r+');
+    fs.readSync(fd, one, 0, 1, 0);
+    one[0] = one[0]! ^ 0xff;
+    fs.writeSync(fd, one, 0, 1, 0);
+    fs.closeSync(fd);
+    console.log('CORRUPTED yes');
+    let hit = false;
+    try {
+      await artifact.verify();
+      hit = true;
+    } catch {
+      hit = false;
+    }
+    console.log(`RESULT ${hit ? 'hit' : 'miss'}`);
+    // Keep the lease (and thus the old payload) alive until killed.
+    setInterval(() => {}, 1000);
+    return;
+  }
+
+  if (mode === 'release') {
+    const artifact = await cache.get(key);
+    console.log(`HELD ${artifact ? 'yes' : 'no'}`);
+    if (artifact) await artifact.release();
+    console.log('RELEASED');
+    await cache.close();
     return;
   }
 
