@@ -5,6 +5,7 @@ export type {
   CacheStats,
   GroupStats,
   PutResult,
+  ReclaimedEntry,
 } from './cache.js';
 export {
   CacheError,
@@ -15,5 +16,7 @@ export {
   LockTimeoutError,
   OutOfSpaceError,
 } from './errors.js';
+export { metadataProbe } from './fsutil.js';
 export { borrowedEntries, planEvictions } from './policy.js';
 export type { CacheConfig, EntryMeta, UsageSnapshot } from './policy.js';
+export type { RecoveryReport } from './recovery.js';

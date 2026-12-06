@@ -5,6 +5,32 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
+/**
+ * Counts metadata records checked and directory enumerations performed
+ * through this module. The cache is designed so that steady-state
+ * operations (stats, write admission, reads) touch a small, bounded
+ * number of metadata records no matter how many entries are cached;
+ * this probe makes that property observable and testable. Payload bytes
+ * (objects, staged payloads, trash contents) are data, not metadata,
+ * and are not counted.
+ */
+export const metadataProbe = {
+  /** Metadata records read (index entries, staging/lease/session/journal records, snapshots, ...). */
+  recordReads: 0,
+  /** Directory enumerations (readdir) over metadata directories. */
+  dirListings: 0,
+  reset(): void {
+    this.recordReads = 0;
+    this.dirListings = 0;
+  },
+  get total(): number {
+    return this.recordReads + this.dirListings;
+  },
+  snapshot(): { recordReads: number; dirListings: number; total: number } {
+    return { recordReads: this.recordReads, dirListings: this.dirListings, total: this.total };
+  },
+};
+
 export async function ensureDir(dir: string): Promise<void> {
   await fs.mkdir(dir, { recursive: true });
 }
@@ -43,7 +69,14 @@ export async function writeFileAtomic(filePath: string, data: string | Buffer): 
   await fs.rename(tmp, filePath);
 }
 
+/** Existence check of a metadata record (counted by the probe). */
+export async function metadataRecordExists(p: string): Promise<boolean> {
+  metadataProbe.recordReads += 1;
+  return pathExists(p);
+}
+
 export async function readJsonFile<T>(p: string): Promise<T | null> {
+  metadataProbe.recordReads += 1;
   try {
     const raw = await fs.readFile(p, 'utf8');
     return JSON.parse(raw) as T;
@@ -53,6 +86,7 @@ export async function readJsonFile<T>(p: string): Promise<T | null> {
 }
 
 export async function listDir(dir: string): Promise<string[]> {
+  metadataProbe.dirListings += 1;
   try {
     return await fs.readdir(dir);
   } catch {

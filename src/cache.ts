@@ -10,9 +10,8 @@ import {
   KeyConflictError,
 } from './errors.js';
 import {
-  dirSizeBytes,
   ensureDir,
-  listDir,
+  metadataRecordExists,
   pathExists,
   readJsonFile,
   sha256OfBuffer,
@@ -31,9 +30,9 @@ import {
   planEvictions,
   SessionRecord,
   StagingRecord,
-  UsageSnapshot,
 } from './policy.js';
-import { cleanupSession, recover } from './recovery.js';
+import { cleanupSession, recover, RecoveryReport } from './recovery.js';
+import { SharedStateStore } from './shared-state.js';
 
 export interface CacheOptions {
   /** Cache directory shared by all processes. */
@@ -57,12 +56,20 @@ export interface CacheOptions {
   lockStaleMs?: number;
 }
 
+export interface ReclaimedEntry {
+  key: string;
+  keyHash: string;
+  size: number;
+}
+
 export interface PutResult {
   key: string;
   digest: string;
   size: number;
   /** True when the same content was already published under this key. */
   alreadyCached: boolean;
+  /** Entries reclaimed to admit this write (empty for idempotent hits). */
+  reclaimed: ReclaimedEntry[];
 }
 
 export interface GroupStats {
@@ -107,19 +114,32 @@ interface Reservation {
   tmpPath: string;
   objectPath: string;
   recordPath: string;
+  reclaimed: ReclaimedEntry[];
 }
 
 export class Cache {
   readonly dir: string;
   readonly group: string;
   readonly config: CacheConfig;
+  /**
+   * What opening this handle recovered from dead processes (sessions,
+   * staging reservations and leases cleaned, records inspected).
+   */
+  readonly recoveryReport: RecoveryReport | null = null;
   private readonly layout: CacheLayout;
   private readonly session: string;
   private readonly now: () => number;
   private readonly lock: DirLock;
+  private readonly store: SharedStateStore;
   private closed = false;
 
-  constructor(options: CacheOptions, config: CacheConfig, session: string) {
+  constructor(
+    options: CacheOptions,
+    config: CacheConfig,
+    session: string,
+    store?: SharedStateStore,
+    recoveryReport?: RecoveryReport,
+  ) {
     this.dir = options.dir;
     this.group = options.group;
     this.config = config;
@@ -132,6 +152,8 @@ export class Cache {
       options.lockStaleMs ?? 30_000,
       options.lockTimeoutMs ?? 15_000,
     );
+    this.store = store ?? new SharedStateStore(this.layout);
+    if (recoveryReport) this.recoveryReport = recoveryReport;
   }
 
   /**
@@ -172,10 +194,8 @@ export class Cache {
       if (existing) {
         if (existing.digest !== digest) throw new KeyConflictError(key);
         await this.markAccess(keyHash);
-        return { key, digest, size: existing.size, alreadyCached: true };
+        return { key, digest, size: existing.size, alreadyCached: true, reclaimed: [] };
       }
-    } else if (await pathExists(this.indexPath(keyHash))) {
-      // Stream re-put of an existing key: resolve after hashing below.
     }
 
     const reservation = await this.reserve(key, keyHash, declaredSize);
@@ -194,16 +214,14 @@ export class Cache {
       );
     }
 
-    const existing = await this.entry(keyHash);
-    if (existing) {
-      await this.abort(reservation);
-      if (existing.digest !== written.digest) throw new KeyConflictError(key);
-      await this.markAccess(keyHash);
-      return { key, digest: written.digest, size: existing.size, alreadyCached: true };
-    }
-
-    await this.commit(reservation, key, written);
-    return { key, digest: written.digest, size: written.size, alreadyCached: false };
+    const outcome = await this.commit(reservation, key, written);
+    return {
+      key,
+      digest: outcome.digest,
+      size: outcome.size,
+      alreadyCached: outcome.alreadyCached,
+      reclaimed: reservation.reclaimed,
+    };
   }
 
   /**
@@ -215,13 +233,14 @@ export class Cache {
   async get(key: string): Promise<Artifact | null> {
     this.assertOpen();
     const keyHash = keyHashOf(key);
-    return await this.lock.withLock(async () => {
-      const meta = await this.entry(keyHash);
+    return await this.withFreshState(async () => {
+      const meta = this.store.getEntry(keyHash);
       if (!meta) return null;
       const objectPath = this.objectPath(keyHash);
       if (!(await pathExists(objectPath))) {
         // Payload lost (e.g. crash mid-reclaim): drop the dangling entry.
         await unlinkQuiet(this.indexPath(keyHash));
+        await this.store.append({ v: 1, type: 'drop', keyHash });
         return null;
       }
       const leaseId = randomUUID();
@@ -237,6 +256,12 @@ export class Cache {
         path.join(this.layout.leasesDir, this.session, `${leaseId}.json`),
         JSON.stringify(lease),
       );
+      await this.store.append({
+        v: 1,
+        type: 'lease+',
+        id: `${this.session}/${leaseId}`,
+        keyHash,
+      });
       return this.makeArtifact(meta, objectPath, leaseId);
     });
   }
@@ -256,13 +281,13 @@ export class Cache {
   }
 
   async has(key: string): Promise<boolean> {
-    return pathExists(this.indexPath(keyHashOf(key)));
+    return metadataRecordExists(this.indexPath(keyHashOf(key)));
   }
 
   async stats(): Promise<CacheStats> {
     this.assertOpen();
-    return await this.lock.withLock(async () => {
-      const snap = await this.scanUsage();
+    return await this.withFreshState(async () => {
+      const snap = this.store.toUsageSnapshot();
       const groups: Record<string, GroupStats> = {};
       for (const g of Object.keys(this.config.guarantees)) {
         const own = snap.entries.filter((e) => e.group === g);
@@ -295,8 +320,16 @@ export class Cache {
     this.closed = true;
     try {
       await this.lock.withLock(async () => {
-        await cleanupSession(this.layout, this.session);
+        await this.store.catchUp();
+        const cleaned = await cleanupSession(this.layout, this.session);
+        for (const s of cleaned.stagingRemoved) {
+          await this.store.append({ v: 1, type: 'stage-', id: s.id });
+        }
+        for (const l of cleaned.leasesRemoved) {
+          await this.store.append({ v: 1, type: 'lease-', id: l.id });
+        }
         await unlinkQuiet(path.join(this.layout.sessionsDir, `${this.session}.json`));
+        await this.store.maybeCompact();
       });
     } catch (err) {
       // The cache directory may already have been removed; then there is
@@ -323,43 +356,24 @@ export class Cache {
     return readJsonFile<EntryMeta>(this.indexPath(keyHash));
   }
 
-  private async scanUsage(): Promise<UsageSnapshot> {
-    const entries: EntryMeta[] = [];
-    for (const name of await listDir(this.layout.indexDir)) {
-      if (!name.endsWith('.json')) continue;
-      const meta = await readJsonFile<EntryMeta>(path.join(this.layout.indexDir, name));
-      if (meta) entries.push(meta);
-    }
-
-    const stagingBytes = new Map<string, number>();
-    for (const sessionDir of await listDir(this.layout.stagingDir)) {
-      const dir = path.join(this.layout.stagingDir, sessionDir);
-      for (const name of await listDir(dir)) {
-        if (!name.endsWith('.json')) continue;
-        const rec = await readJsonFile<StagingRecord>(path.join(dir, name));
-        if (!rec) continue;
-        stagingBytes.set(rec.group, (stagingBytes.get(rec.group) ?? 0) + rec.size);
-      }
-    }
-
-    const leased = new Set<string>();
-    for (const sessionDir of await listDir(this.layout.leasesDir)) {
-      const dir = path.join(this.layout.leasesDir, sessionDir);
-      for (const name of await listDir(dir)) {
-        if (!name.endsWith('.json')) continue;
-        const rec = await readJsonFile<LeaseRecord>(path.join(dir, name));
-        if (rec) leased.add(rec.keyHash);
-      }
-    }
-
-    const trashBytes = await dirSizeBytes(this.layout.trashDir);
-    return { entries, stagingBytes, trashBytes, leased };
+  /**
+   * Run `fn` under the metadata lock with the shared state caught up to
+   * the latest journaled mutation, compacting the journal afterwards if
+   * it grew past the threshold.
+   */
+  private async withFreshState<T>(fn: () => Promise<T>): Promise<T> {
+    return await this.lock.withLock(async () => {
+      await this.store.catchUp();
+      const result = await fn();
+      await this.store.maybeCompact();
+      return result;
+    });
   }
 
   /**
-   * Admit a write of `size` bytes: reclaim per the quota policy if needed,
-   * then register a write-intent record. Payload bytes are written by the
-   * caller afterwards, outside the lock.
+   * Admit a write of `size` bytes: reclaim per the quota policy if
+   * needed, then register a write-intent record. Payload bytes are
+   * written by the caller afterwards, outside the lock.
    */
   private async reserve(key: string, keyHash: string, size: number): Promise<Reservation> {
     const writeId = randomUUID();
@@ -367,23 +381,29 @@ export class Cache {
     const tmpPath = path.join(stagingDir, `${writeId}.tmp`);
     const objectPath = this.objectPath(keyHash);
     const recordPath = path.join(stagingDir, `${writeId}.json`);
-    const trashed: string[] = [];
+    const reclaimed: ReclaimedEntry[] = [];
 
-    await this.lock.withLock(async () => {
-      const snap = await this.scanUsage();
-      const plan = planEvictions(snap, this.config, this.group, size);
+    await this.withFreshState(async () => {
+      const plan = planEvictions(this.store.toUsageSnapshot(), this.config, this.group, size);
       for (const victim of plan.evict) {
         // Object to trash first, then the index entry: a crash in between
         // leaves a dangling index record that `get` repairs, never an
-        // untracked payload.
+        // untracked payload. The trash payload is unlinked within the
+        // same critical section, so the budget never observes both the
+        // victim and its trash copy; a crash in between leaves the trash
+        // file for recovery.
         const trashPath = path.join(this.layout.trashDir, victim.keyHash);
         try {
           await fs.rename(this.objectPath(victim.keyHash), trashPath);
-          trashed.push(trashPath);
         } catch (err) {
+          // Already gone (a crashed peer left the entry dangling): the
+          // bytes are free either way; the drop below reconciles peers.
           if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
         }
         await unlinkQuiet(this.indexPath(victim.keyHash));
+        await unlinkQuiet(trashPath);
+        await this.store.append({ v: 1, type: 'drop', keyHash: victim.keyHash });
+        reclaimed.push({ key: victim.key, keyHash: victim.keyHash, size: victim.size });
       }
       const rec: StagingRecord = {
         key,
@@ -398,66 +418,111 @@ export class Cache {
       };
       await ensureDir(stagingDir);
       await writeFileAtomic(recordPath, JSON.stringify(rec));
+      await this.store.append({
+        v: 1,
+        type: 'stage+',
+        id: `${this.session}/${writeId}`,
+        group: this.group,
+        size,
+      });
     });
 
-    // Reclaimed payloads count toward the budget until actually unlinked;
-    // do it right away, outside the lock. If we die first, recovery
-    // empties the trash.
-    for (const p of trashed) await unlinkQuiet(p);
-
-    return { writeId, keyHash, tmpPath, objectPath, recordPath };
+    return { writeId, keyHash, tmpPath, objectPath, recordPath, reclaimed };
   }
 
-  /** Atomically publish a fully written payload and register the entry. */
+  /**
+   * Atomically publish a fully written payload and register the entry.
+   * If another process published the same key while our payload was in
+   * flight, our staged payload is rolled back instead: identical content
+   * is an idempotent hit, different content a KeyConflictError.
+   */
   private async commit(
     reservation: Reservation,
     key: string,
     written: { size: number; digest: string },
-  ): Promise<void> {
+  ): Promise<{ digest: string; size: number; alreadyCached: boolean }> {
     const now = this.now();
-    const meta: EntryMeta = {
-      key,
-      keyHash: reservation.keyHash,
-      group: this.group,
-      size: written.size,
-      digest: written.digest,
-      createdAt: now,
-      lastAccess: now, // publishing counts as a successful access
-    };
-    await this.lock.withLock(async () => {
+    let outcome: { digest: string; size: number; alreadyCached: boolean } | null = null;
+    await this.withFreshState(async () => {
+      const stageId = `${this.session}/${reservation.writeId}`;
+      const existing = this.store.getEntry(reservation.keyHash);
+      if (existing) {
+        await this.store.append({ v: 1, type: 'stage-', id: stageId });
+        await unlinkQuiet(reservation.tmpPath);
+        await unlinkQuiet(reservation.recordPath);
+        if (existing.digest !== written.digest) return; // conflict, handled below
+        existing.lastAccess = now; // re-publishing counts as a successful access
+        await writeFileAtomic(this.indexPath(reservation.keyHash), JSON.stringify(existing));
+        await this.store.append({ v: 1, type: 'access', keyHash: reservation.keyHash, lastAccess: now });
+        outcome = { digest: existing.digest, size: existing.size, alreadyCached: true };
+        return;
+      }
+      const meta: EntryMeta = {
+        key,
+        keyHash: reservation.keyHash,
+        group: this.group,
+        size: written.size,
+        digest: written.digest,
+        createdAt: now,
+        lastAccess: now, // publishing counts as a successful access
+      };
       await fs.rename(reservation.tmpPath, reservation.objectPath);
       await writeFileAtomic(this.indexPath(reservation.keyHash), JSON.stringify(meta));
+      await this.store.append({ v: 1, type: 'stage-', id: stageId });
+      await this.store.append({ v: 1, type: 'publish', entry: meta });
+      // The staging record is unlinked last: if we die before unlinking
+      // it, recovery sees the committed entry and re-journals the
+      // publish, so no committed write is ever lost to peers.
       await unlinkQuiet(reservation.recordPath);
+      outcome = { digest: written.digest, size: written.size, alreadyCached: false };
     });
+    if (!outcome) throw new KeyConflictError(key);
+    return outcome;
   }
 
   /** Roll back an admitted write that failed before committing. */
   private async abort(reservation: Reservation): Promise<void> {
-    await unlinkQuiet(reservation.tmpPath);
-    await unlinkQuiet(reservation.recordPath);
+    try {
+      await this.withFreshState(async () => {
+        await this.store.append({
+          v: 1,
+          type: 'stage-',
+          id: `${this.session}/${reservation.writeId}`,
+        });
+        await unlinkQuiet(reservation.tmpPath);
+        await unlinkQuiet(reservation.recordPath);
+      });
+    } catch {
+      // Releasing the reservation must never mask the original error;
+      // any leftover is cleaned by recovery.
+      await unlinkQuiet(reservation.tmpPath);
+      await unlinkQuiet(reservation.recordPath);
+    }
   }
 
   private async markAccess(keyHash: string): Promise<void> {
-    await this.lock.withLock(async () => {
-      const meta = await this.entry(keyHash);
+    await this.withFreshState(async () => {
+      const meta = this.store.getEntry(keyHash);
       if (!meta) return;
       meta.lastAccess = this.now();
       await writeFileAtomic(this.indexPath(keyHash), JSON.stringify(meta));
+      await this.store.append({ v: 1, type: 'access', keyHash, lastAccess: meta.lastAccess });
     });
   }
 
   /** A verified-corrupt entry is not a hit; remove it so future lookups miss cleanly. */
   private async removeCorrupt(keyHash: string): Promise<void> {
     const trashPath = path.join(this.layout.trashDir, keyHash);
-    await this.lock.withLock(async () => {
+    await this.withFreshState(async () => {
       try {
         await fs.rename(this.objectPath(keyHash), trashPath);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
       }
       await unlinkQuiet(this.indexPath(keyHash));
+      await unlinkQuiet(trashPath);
+      await this.store.append({ v: 1, type: 'drop', keyHash });
     });
-    await unlinkQuiet(trashPath);
   }
 
   private makeArtifact(meta: EntryMeta, objectPath: string, leaseId: string): Artifact {
@@ -494,7 +559,24 @@ export class Cache {
       async release(): Promise<void> {
         if (released) return;
         released = true;
-        await unlinkQuiet(leasePath);
+        if (self.closed) {
+          // close() already removed this session's lease files.
+          await unlinkQuiet(leasePath);
+          return;
+        }
+        try {
+          await self.withFreshState(async () => {
+            await unlinkQuiet(leasePath);
+            await self.store.append({
+              v: 1,
+              type: 'lease-',
+              id: `${self.session}/${leaseId}`,
+            });
+          });
+        } catch (err) {
+          // The cache directory may already have been removed.
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        }
       },
     };
   }
@@ -538,7 +620,8 @@ export async function openCache(options: CacheOptions): Promise<Cache> {
   }
 
   const session = `${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
-  const cache = new Cache(options, config, session);
+  const store = new SharedStateStore(layout);
+  let report: RecoveryReport | null = null;
   const lock = new DirLock(
     layout.lockDir,
     session,
@@ -546,7 +629,23 @@ export async function openCache(options: CacheOptions): Promise<Cache> {
     options.lockTimeoutMs ?? 15_000,
   );
   await lock.withLock(async () => {
-    await recover(layout);
+    await store.load();
+    report = await recover(layout);
+    // Replay the recovery effects into the journal so every open process
+    // converges to the recovered state on its next operation.
+    for (const entry of report.committed) {
+      await store.append({ v: 1, type: 'publish', entry });
+    }
+    for (const s of report.stagingRemoved) {
+      await store.append({ v: 1, type: 'stage-', id: s.id });
+    }
+    for (const l of report.leasesRemoved) {
+      await store.append({ v: 1, type: 'lease-', id: l.id });
+    }
+    if (report.trashEmptied) {
+      await store.append({ v: 1, type: 'trash', bytes: 0 });
+    }
+    await store.maybeCompact();
     const rec: SessionRecord = {
       pid: process.pid,
       group: options.group,
@@ -557,7 +656,7 @@ export async function openCache(options: CacheOptions): Promise<Cache> {
       JSON.stringify(rec),
     );
   });
-  return cache;
+  return new Cache(options, config, session, store, report ?? undefined);
 }
 
 function validateConfig(config: CacheConfig): void {

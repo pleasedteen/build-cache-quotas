@@ -12,11 +12,20 @@ import path from 'node:path';
  *   <dir>/leases/<session>/<leaseId>.json       active read leases (metadata)
  *   <dir>/sessions/<session>.json               live process registry (metadata)
  *   <dir>/trash/<keyHash>.<ts>   reclaimed payloads awaiting unlink (budgeted)
+ *   <dir>/journal/<seq>.json    metadata mutations, one record per change (metadata)
+ *   <dir>/state/snapshot.json   compacted shared-state snapshot (metadata)
  *   <dir>/lock/                  mkdir-based mutex for metadata updates
  *
  * The space budget covers objects + staging payloads + trash. Everything
- * else (index, leases, sessions, staging records, config) is metadata and
- * is accounted separately (here: not at all).
+ * else (index, leases, sessions, staging records, journal, snapshots,
+ * config) is metadata and is accounted separately (here: not at all).
+ *
+ * Steady-state operations never enumerate or rescan the index: every
+ * mutation is appended to the journal while holding the lock, and each
+ * process keeps an in-memory copy of the shared state that it refreshes
+ * by reading only the journal records it has not seen yet. The snapshot
+ * bounds that catch-up work for processes that open the cache or fall
+ * far behind.
  */
 export interface CacheLayout {
   dir: string;
@@ -27,10 +36,14 @@ export interface CacheLayout {
   leasesDir: string;
   sessionsDir: string;
   trashDir: string;
+  journalDir: string;
+  stateDir: string;
+  snapshotPath: string;
   lockDir: string;
 }
 
 export function layoutOf(dir: string): CacheLayout {
+  const stateDir = path.join(dir, 'state');
   return {
     dir,
     configPath: path.join(dir, 'config.json'),
@@ -40,12 +53,24 @@ export function layoutOf(dir: string): CacheLayout {
     leasesDir: path.join(dir, 'leases'),
     sessionsDir: path.join(dir, 'sessions'),
     trashDir: path.join(dir, 'trash'),
+    journalDir: path.join(dir, 'journal'),
+    stateDir,
+    snapshotPath: path.join(stateDir, 'snapshot.json'),
     lockDir: path.join(dir, 'lock'),
   };
 }
 
 export function allDirs(l: CacheLayout): string[] {
-  return [l.indexDir, l.objectsDir, l.stagingDir, l.leasesDir, l.sessionsDir, l.trashDir];
+  return [
+    l.indexDir,
+    l.objectsDir,
+    l.stagingDir,
+    l.leasesDir,
+    l.sessionsDir,
+    l.trashDir,
+    l.journalDir,
+    l.stateDir,
+  ];
 }
 
 /** Keys are arbitrary build fingerprints; they are hashed to a file name. */
