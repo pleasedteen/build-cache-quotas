@@ -11,12 +11,14 @@ import path from 'node:path';
  *   <dir>/staging/<session>/<writeId>.json      write-intent record (metadata)
  *   <dir>/leases/<session>/<leaseId>.json       active read leases (metadata)
  *   <dir>/sessions/<session>.json               live process registry (metadata)
- *   <dir>/trash/<keyHash>.<ts>   reclaimed payloads awaiting unlink (budgeted)
+ *   <dir>/trash/<reclaimId>                     reclaimed payloads awaiting unlink (budgeted)
+ *   <dir>/reclaims/<reclaimId>.json             reclaim journal: makes object->trash
+ *                                               renames crash-recoverable (metadata)
  *   <dir>/lock/                  mkdir-based mutex for metadata updates
  *
  * The space budget covers objects + staging payloads + trash. Everything
- * else (index, leases, sessions, staging records, config) is metadata and
- * is accounted separately (here: not at all).
+ * else (index, leases, sessions, staging records, reclaim journals,
+ * config) is metadata and is accounted separately (here: not at all).
  */
 export interface CacheLayout {
   dir: string;
@@ -27,6 +29,7 @@ export interface CacheLayout {
   leasesDir: string;
   sessionsDir: string;
   trashDir: string;
+  reclaimsDir: string;
   lockDir: string;
 }
 
@@ -40,12 +43,21 @@ export function layoutOf(dir: string): CacheLayout {
     leasesDir: path.join(dir, 'leases'),
     sessionsDir: path.join(dir, 'sessions'),
     trashDir: path.join(dir, 'trash'),
+    reclaimsDir: path.join(dir, 'reclaims'),
     lockDir: path.join(dir, 'lock'),
   };
 }
 
 export function allDirs(l: CacheLayout): string[] {
-  return [l.indexDir, l.objectsDir, l.stagingDir, l.leasesDir, l.sessionsDir, l.trashDir];
+  return [
+    l.indexDir,
+    l.objectsDir,
+    l.stagingDir,
+    l.leasesDir,
+    l.sessionsDir,
+    l.trashDir,
+    l.reclaimsDir,
+  ];
 }
 
 /** Keys are arbitrary build fingerprints; they are hashed to a file name. */

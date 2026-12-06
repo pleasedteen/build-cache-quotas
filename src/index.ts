@@ -17,3 +17,4 @@ export {
 } from './errors.js';
 export { borrowedEntries, planEvictions } from './policy.js';
 export type { CacheConfig, EntryMeta, UsageSnapshot } from './policy.js';
+export type { FaultHooks } from './faults.js';

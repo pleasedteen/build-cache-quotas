@@ -9,17 +9,34 @@ import {
 } from './fsutil.js';
 import { CacheLayout } from './layout.js';
 import { SessionRecord, StagingRecord } from './policy.js';
+import { reconcileReclaims, repairDanglingIndexes } from './reclaim.js';
+
+export interface RecoveryReport {
+  /** Session ids whose dead-process leftovers were reclaimed. */
+  reclaimedSessions: string[];
+  /** Trash payloads that still need a physical unlink (done lock-free). */
+  pendingUnlink: string[];
+  /** keyHashes whose dangling index entries were repaired. */
+  repairedIndexes: string[];
+}
 
 /**
  * Crash recovery. Runs while holding the cache lock, typically right after
  * opening the cache.
  *
  * Only unfinished operations are inspected: the session registry, the
- * write-intent records and read leases of *dead* processes, and the trash
- * directory. Published entries and object payloads are never scanned or
- * touched, so intact published artifacts always survive.
+ * write-intent records and read leases of *dead* processes, the reclaim
+ * journals and the trash directory. Published entries without an
+ * in-flight reclamation are never scanned or touched, so intact
+ * published artifacts always survive and repeated recoveries never
+ * disturb unrelated entries.
+ *
+ * Metadata reconciliation happens under the lock. Trash payloads that
+ * still need a physical unlink are returned in `pendingUnlink`: the
+ * caller hands them to the detached TrashReaper after releasing the lock,
+ * so a stuck unlink cannot block other processes' metadata operations.
  */
-export async function recover(layout: CacheLayout): Promise<{ reclaimedSessions: string[] }> {
+export async function recover(layout: CacheLayout): Promise<RecoveryReport> {
   const reclaimed: string[] = [];
 
   for (const name of await listDir(layout.sessionsDir)) {
@@ -33,12 +50,20 @@ export async function recover(layout: CacheLayout): Promise<{ reclaimedSessions:
     reclaimed.push(sessionId);
   }
 
-  // Payloads that were reclaimed but not yet unlinked when a process died.
-  for (const name of await listDir(layout.trashDir)) {
-    await unlinkQuiet(path.join(layout.trashDir, name));
+  // Finish reclamations interrupted by a crash or a failed deletion.
+  const reclaim = await reconcileReclaims(layout);
+  // Defence in depth: an index whose payload is gone is a phantom entry
+  // (would pass has() but fail get()); take it offline.
+  const dangling = await repairDanglingIndexes(layout);
+  for (const h of dangling) {
+    if (!reclaim.repairedIndexes.includes(h)) reclaim.repairedIndexes.push(h);
   }
 
-  return { reclaimedSessions: reclaimed };
+  return {
+    reclaimedSessions: reclaimed,
+    pendingUnlink: reclaim.pendingUnlink,
+    repairedIndexes: reclaim.repairedIndexes,
+  };
 }
 
 /**
@@ -46,6 +71,11 @@ export async function recover(layout: CacheLayout): Promise<{ reclaimedSessions:
  * read leases, in-flight write payloads, and write-intent records. A
  * write whose entry already reached the index committed successfully, so
  * only its record is dropped — the published object is kept.
+ *
+ * Every unlink is best-effort: a failed cleanup must not prevent the
+ * session (and its reservation) from being reclaimed. Payloads that
+ * survive a failed unlink are reconciled on the next recovery and, being
+ * uncommitted staging, never become phantom published entries.
  */
 export async function cleanupSession(layout: CacheLayout, sessionId: string): Promise<void> {
   const stagingDir = path.join(layout.stagingDir, sessionId);

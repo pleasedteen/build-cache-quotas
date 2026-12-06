@@ -106,6 +106,11 @@ export interface EvictionPlan {
  *  - Within a group, entries are reclaimed coldest (least recently
  *    successfully accessed) first; entries pinned by a read lease are not
  *    reclaimable.
+ *  - Trash payloads still occupy budget but are *not* reclaimable here:
+ *    their physical delete already failed or is in flight, so evicting
+ *    entries cannot free those bytes. The write has to fit into
+ *    `totalBudget - trash` using entry reclamation alone; otherwise the
+ *    caller gets OutOfSpaceError and nothing is reclaimed.
  *  - If every reclaimable candidate still does not free enough space, the
  *    caller must be able to see that: an OutOfSpaceError is thrown and
  *    nothing is reclaimed.
@@ -121,12 +126,19 @@ export function planEvictions(
     throw new Error(`unknown cache group "${group}"`);
   }
 
-  let used = snapshot.trashBytes;
-  for (const e of snapshot.entries) used += e.size;
-  for (const b of snapshot.stagingBytes.values()) used += b;
+  let entryBytes = 0;
+  for (const e of snapshot.entries) entryBytes += e.size;
+  let stagingBytes = 0;
+  for (const b of snapshot.stagingBytes.values()) stagingBytes += b;
 
-  const free = config.totalBudget - used;
-  const need = size - free;
+  // Trash payloads are still on disk and their physical delete already
+  // failed or is in flight; this admission cannot shrink trash. The write
+  // therefore has to fit entirely within `budget - trash`, making room by
+  // reclaiming live entries only. `need` is the number of live-entry
+  // bytes that must be reclaimed; if fewer are reclaimable the write gets
+  // OutOfSpaceError and nothing is touched.
+  const need = entryBytes + stagingBytes + size - (config.totalBudget - snapshot.trashBytes);
+
   const guaranteed =
     publishedBytes(snapshot.entries, group) + (snapshot.stagingBytes.get(group) ?? 0) + size <=
     guarantee;
@@ -154,7 +166,7 @@ export function planEvictions(
     for (const c of candidates) {
       if (!snapshot.leased.has(c.keyHash)) reclaimable += c.size;
     }
-    throw new OutOfSpaceError(group, need, reclaimable);
+    throw new OutOfSpaceError(group, Math.max(0, need), reclaimable);
   }
   return { evict, guaranteed };
 }

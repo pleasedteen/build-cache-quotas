@@ -9,6 +9,7 @@ import {
   DigestMismatchError,
   KeyConflictError,
 } from './errors.js';
+import { FaultHooks } from './faults.js';
 import {
   dirSizeBytes,
   ensureDir,
@@ -33,6 +34,11 @@ import {
   StagingRecord,
   UsageSnapshot,
 } from './policy.js';
+import {
+  journalReclaim,
+  sweepPendingReclaims,
+} from './reclaim.js';
+import { TrashReaper } from './reaper.js';
 import { cleanupSession, recover } from './recovery.js';
 
 export interface CacheOptions {
@@ -55,6 +61,11 @@ export interface CacheOptions {
   lockTimeoutMs?: number;
   /** Age after which a lock whose owner died is broken. Default 30000 ms. */
   lockStaleMs?: number;
+  /**
+   * Test-only fault injection. Simulated failures are handled exactly
+   * like the real I/O failures they stand in for.
+   */
+  faults?: FaultHooks;
 }
 
 export interface PutResult {
@@ -117,6 +128,8 @@ export class Cache {
   private readonly session: string;
   private readonly now: () => number;
   private readonly lock: DirLock;
+  private readonly faults?: FaultHooks;
+  private readonly reaper: TrashReaper;
   private closed = false;
 
   constructor(options: CacheOptions, config: CacheConfig, session: string) {
@@ -126,12 +139,14 @@ export class Cache {
     this.layout = layoutOf(options.dir);
     this.session = session;
     this.now = options.now ?? Date.now;
+    this.faults = options.faults;
     this.lock = new DirLock(
       this.layout.lockDir,
       session,
       options.lockStaleMs ?? 30_000,
       options.lockTimeoutMs ?? 15_000,
     );
+    this.reaper = new TrashReaper(this.faults);
   }
 
   /**
@@ -293,6 +308,7 @@ export class Cache {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.reaper.close();
     try {
       await this.lock.withLock(async () => {
         await cleanupSession(this.layout, this.session);
@@ -306,6 +322,11 @@ export class Cache {
   }
 
   // ------------------------------------------------------------------
+
+  /** Hand recovered trash payloads to this handle's detached reaper. */
+  reapTrash(payloads: string[]): void {
+    this.reaper.enqueue(payloads);
+  }
 
   private assertOpen(): void {
     if (this.closed) throw new CacheError('E_CACHE_CLOSED', 'cache handle is closed');
@@ -360,6 +381,12 @@ export class Cache {
    * Admit a write of `size` bytes: reclaim per the quota policy if needed,
    * then register a write-intent record. Payload bytes are written by the
    * caller afterwards, outside the lock.
+   *
+   * Reclamation is journaled before any payload moves, and physical
+   * deletes are handed to the detached trash reaper: a failed or stuck
+   * unlink neither aborts the admitted write nor blocks other processes,
+   * and the leftover trash keeps consuming budget until a retry removes
+   * it.
    */
   private async reserve(key: string, keyHash: string, size: number): Promise<Reservation> {
     const writeId = randomUUID();
@@ -367,23 +394,24 @@ export class Cache {
     const tmpPath = path.join(stagingDir, `${writeId}.tmp`);
     const objectPath = this.objectPath(keyHash);
     const recordPath = path.join(stagingDir, `${writeId}.json`);
-    const trashed: string[] = [];
+    const trashToUnlink: string[] = [];
+
+    // Reconcile leftover journals before planning so bytes that are
+    // already offline are retried instead of evicting live entries.
+    const swept = await sweepPendingReclaims(this.layout, (fn) => this.lock.withLock(fn));
+    this.reaper.enqueue(swept);
 
     await this.lock.withLock(async () => {
       const snap = await this.scanUsage();
       const plan = planEvictions(snap, this.config, this.group, size);
       for (const victim of plan.evict) {
-        // Object to trash first, then the index entry: a crash in between
-        // leaves a dangling index record that `get` repairs, never an
-        // untracked payload.
-        const trashPath = path.join(this.layout.trashDir, victim.keyHash);
-        try {
-          await fs.rename(this.objectPath(victim.keyHash), trashPath);
-          trashed.push(trashPath);
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-        }
-        await unlinkQuiet(this.indexPath(victim.keyHash));
+        // Journal first, then move the payload to trash, then drop the
+        // index entry. A crash at any point is finished deterministically
+        // by reconcileReclaims: the entry ends up either fully live or
+        // fully offline — never a dangling index that has() advertises
+        // but get() cannot serve.
+        const rec = await journalReclaim(this.layout, victim.keyHash, this.now, this.faults);
+        if (rec.trashPath) trashToUnlink.push(rec.trashPath);
       }
       const rec: StagingRecord = {
         key,
@@ -400,15 +428,18 @@ export class Cache {
       await writeFileAtomic(recordPath, JSON.stringify(rec));
     });
 
-    // Reclaimed payloads count toward the budget until actually unlinked;
-    // do it right away, outside the lock. If we die first, recovery
-    // empties the trash.
-    for (const p of trashed) await unlinkQuiet(p);
+    // Detached physical delete: never blocks the admitted write and is
+    // retried until it succeeds; bytes stay billed in trash until then.
+    this.reaper.enqueue(trashToUnlink);
 
     return { writeId, keyHash, tmpPath, objectPath, recordPath };
   }
 
-  /** Atomically publish a fully written payload and register the entry. */
+  /**
+   * Atomically publish a fully written payload and register the entry.
+   * Runs under the lock. Any failure rolls the reservation back so a
+   * failed write never keeps its staging reservation on the budget.
+   */
   private async commit(
     reservation: Reservation,
     key: string,
@@ -425,16 +456,52 @@ export class Cache {
       lastAccess: now, // publishing counts as a successful access
     };
     await this.lock.withLock(async () => {
-      await fs.rename(reservation.tmpPath, reservation.objectPath);
-      await writeFileAtomic(this.indexPath(reservation.keyHash), JSON.stringify(meta));
+      try {
+        await fs.rename(reservation.tmpPath, reservation.objectPath);
+        await writeFileAtomic(this.indexPath(reservation.keyHash), JSON.stringify(meta));
+      } catch (err) {
+        // Nothing was published. Drop the write-intent record (which is
+        // what charges the reservation) under the lock, and detach the
+        // payload cleanup so a stuck unlink cannot wedge the metadata lock.
+        await unlinkQuiet(reservation.recordPath);
+        void this.unlinkStaging(reservation.tmpPath).catch(() => {});
+        if (reservation.tmpPath !== reservation.objectPath) {
+          void this.unlinkStaging(reservation.objectPath).catch(() => {});
+        }
+        throw err;
+      }
       await unlinkQuiet(reservation.recordPath);
     });
   }
 
-  /** Roll back an admitted write that failed before committing. */
+  /**
+   * Roll back an admitted write that failed before committing. Lock-free
+   * and fully best-effort: the write-intent record is what charges the
+   * reservation, so it is always removed; a payload that survives a failed
+   * unlink is uncommitted staging and is swept when the session ends.
+   */
   private async abort(reservation: Reservation): Promise<void> {
-    await unlinkQuiet(reservation.tmpPath);
+    await this.rollbackReservation(reservation);
+  }
+
+  private async rollbackReservation(reservation: Reservation): Promise<void> {
+    await this.unlinkStaging(reservation.tmpPath);
     await unlinkQuiet(reservation.recordPath);
+  }
+
+  private async unlinkStaging(p: string): Promise<void> {
+    if (this.faults?.unlinkStaging) {
+      try {
+        await this.faults.unlinkStaging(p);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+        // Simulated deletion failure: leave the payload behind; the
+        // record removal (or session cleanup) still frees the quota.
+        return;
+      }
+      return;
+    }
+    await unlinkQuiet(p);
   }
 
   private async markAccess(keyHash: string): Promise<void> {
@@ -448,16 +515,14 @@ export class Cache {
 
   /** A verified-corrupt entry is not a hit; remove it so future lookups miss cleanly. */
   private async removeCorrupt(keyHash: string): Promise<void> {
-    const trashPath = path.join(this.layout.trashDir, keyHash);
+    let trashPath = '';
     await this.lock.withLock(async () => {
-      try {
-        await fs.rename(this.objectPath(keyHash), trashPath);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      }
-      await unlinkQuiet(this.indexPath(keyHash));
+      const rec = await journalReclaim(this.layout, keyHash, this.now, this.faults);
+      trashPath = rec.trashPath;
     });
-    await unlinkQuiet(trashPath);
+    // Detached delete; a failure leaves the bytes billed in trash and the
+    // reaper retries them.
+    if (trashPath) this.reaper.enqueue([trashPath]);
   }
 
   private makeArtifact(meta: EntryMeta, objectPath: string, leaseId: string): Artifact {
@@ -545,8 +610,10 @@ export async function openCache(options: CacheOptions): Promise<Cache> {
     options.lockStaleMs ?? 30_000,
     options.lockTimeoutMs ?? 15_000,
   );
+  let pendingUnlink: string[] = [];
   await lock.withLock(async () => {
-    await recover(layout);
+    const report = await recover(layout);
+    pendingUnlink = report.pendingUnlink;
     const rec: SessionRecord = {
       pid: process.pid,
       group: options.group,
@@ -557,6 +624,10 @@ export async function openCache(options: CacheOptions): Promise<Cache> {
       JSON.stringify(rec),
     );
   });
+  // Physical deletes are detached and retried by the reaper: a stuck
+  // unlink never blocks open() or other processes, and the payloads stay
+  // budgeted in trash until the delete actually succeeds.
+  cache.reapTrash(pendingUnlink);
   return cache;
 }
 
